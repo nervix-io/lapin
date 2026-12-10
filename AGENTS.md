@@ -53,6 +53,7 @@ Lapin is an async AMQP 0.9.1 client. The core abstraction is a `Connection` (one
 - An EOF that does not fail the transport at once, during a handshake or a transport switch, stops reading: pending writes are waited for, EOF is not read again.
 - Implements automatic reconnection with exponential backoff (`backon` crate).
 - State machine: `Initial → Connected → Stop`.
+- With `ConnectionProperties::with_max_buffered_deliveries`, an open connection neither parses nor reads while one of its stream consumers buffers that many deliveries the application has not taken (`reads_held`), so TCP flow control holds the server back. `ConsumerBufferLimit` (`consumer_buffer_limit.rs`) counts the full consumers; a consumer marks itself full or not under its own lock after each delivery, take and state change, and wakes the loop up once it has room. Consumers with a delegate or being cancelled never hold the reads, a closing or recovering connection always reads, and the heartbeat does not count the unread frames as a silent server.
 
 **Internal RPC (`internal_rpc.rs`)**
 - `InternalRPCHandle` (cloneable `flume` sender) lets channels submit commands (Ack, Nack, Reject, CreateChannel, CloseChannel, …) to the IO loop without shared mutable state.

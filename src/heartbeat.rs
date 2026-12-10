@@ -1,4 +1,7 @@
-use crate::{ConnectionStatus, ErrorKind, internal_rpc::InternalRPCHandle, killswitch::KillSwitch};
+use crate::{
+    ConnectionStatus, ErrorKind, consumer_buffer_limit::ConsumerBufferLimit,
+    internal_rpc::InternalRPCHandle, killswitch::KillSwitch,
+};
 use async_rs::{Runtime, traits::*};
 use std::{
     fmt,
@@ -10,17 +13,23 @@ use tracing::error;
 #[derive(Clone)]
 pub(crate) struct Heartbeat<RK: RuntimeKit + Clone + Send + 'static> {
     connection_status: ConnectionStatus,
+    consumer_buffers: ConsumerBufferLimit,
     killswitch: KillSwitch,
     runtime: Runtime<RK>,
     inner: Arc<Mutex<Inner>>,
 }
 
 impl<RK: RuntimeKit + Clone + Send + 'static> Heartbeat<RK> {
-    pub(crate) fn new(connection_status: ConnectionStatus, runtime: Runtime<RK>) -> Self {
+    pub(crate) fn new(
+        connection_status: ConnectionStatus,
+        runtime: Runtime<RK>,
+        consumer_buffers: ConsumerBufferLimit,
+    ) -> Self {
         let killswitch = Default::default();
         let inner = Default::default();
         Self {
             connection_status,
+            consumer_buffers,
             killswitch,
             runtime,
             inner,
@@ -59,8 +68,13 @@ impl<RK: RuntimeKit + Clone + Send + 'static> Heartbeat<RK> {
             return None;
         }
 
-        self.lock_inner()
-            .poll_timeout(internal_rpc, &self.killswitch)
+        let mut inner = self.lock_inner();
+        if self.consumer_buffers.holds_reads() {
+            // The IO loop leaves the server's frames unread while a consumer is full: what it
+            // does not read is not a silent server.
+            inner.update_last_read();
+        }
+        inner.poll_timeout(internal_rpc, &self.killswitch)
     }
 
     pub(crate) fn update_last_write(&self) {
@@ -158,5 +172,59 @@ impl Inner {
         self.update_last_read();
         self.update_last_write();
         self.poison = KillSwitch::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ConnectionState, auth::DefaultAuthProvider, frames::Frames, internal_rpc::InternalRPC,
+        runtime, secret_update::SecretUpdate, socket_state::SocketState, uri::AMQPUri,
+    };
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn frames_left_unread_for_a_full_consumer_are_not_a_silent_server() {
+        let uri = AMQPUri::default();
+        let status = ConnectionStatus::new(&uri);
+        status.set_state(ConnectionState::Connected);
+        let runtime = runtime::default_runtime().unwrap();
+        let limit = ConsumerBufferLimit::new(NonZeroUsize::new(1));
+        let heartbeat = Heartbeat::new(status.clone(), runtime.clone(), limit.clone());
+        let secret_update = SecretUpdate::new(
+            status.clone(),
+            runtime.clone(),
+            Arc::new(DefaultAuthProvider::new(&uri)),
+        );
+        let rpc = InternalRPC::new(
+            runtime,
+            heartbeat.clone(),
+            secret_update,
+            Frames::default(),
+            SocketState::default().handle(),
+        );
+        let internal_rpc = rpc.handle();
+        let poison = KillSwitch::default();
+        heartbeat.set_timeout(Duration::from_millis(10));
+        let long_ago = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("the clock reads more than a second");
+
+        limit.hold();
+        heartbeat.lock_inner().last_read = long_ago;
+        assert!(heartbeat.poll_timeout(&internal_rpc, &poison).is_some());
+        assert!(
+            !heartbeat.killswitch().killed(),
+            "the IO loop chose not to read; the server is not silent"
+        );
+
+        limit.release();
+        heartbeat.lock_inner().last_read = long_ago;
+        assert!(heartbeat.poll_timeout(&internal_rpc, &poison).is_none());
+        assert!(
+            heartbeat.killswitch().killed(),
+            "a connection that reads and hears nothing for too long is closed as before"
+        );
     }
 }

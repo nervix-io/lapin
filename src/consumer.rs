@@ -1,8 +1,9 @@
 use crate::{
     BasicProperties, Error, Result,
     channel_closer::ChannelCloser,
+    consumer_buffer_limit::ConsumerBufferLimit,
     consumer_canceler::ConsumerCanceler,
-    consumer_status::ConsumerStatus,
+    consumer_status::{ConsumerState, ConsumerStatus},
     error_holder::ErrorHolder,
     internal_rpc::InternalRPCHandle,
     listener::Listener,
@@ -156,6 +157,7 @@ impl Consumer {
         queue: ShortString,
         options: BasicConsumeOptions,
         arguments: FieldTable,
+        buffer_limit: ConsumerBufferLimit,
     ) -> Self {
         let (sender, receiver) = flume::unbounded();
         let status = ConsumerStatus::default();
@@ -165,6 +167,7 @@ impl Consumer {
                 consumer_tag,
                 receiver,
                 internal_rpc.clone(),
+                buffer_limit,
             ))),
             status,
             internal_rpc,
@@ -224,11 +227,13 @@ impl Consumer {
                 .spawn_infallible(delegate.on_new_delivery(delivery));
         }
         status.set_delegate(Some(Arc::new(delegate)));
+        inner.refresh_hold(status.state());
     }
 
     pub(crate) fn reset(&self) {
-        self.lock_inner()
-            .reset(self.options.no_ack, self.status.delegate());
+        let mut inner = self.lock_inner();
+        inner.reset(self.options.no_ack, self.status.delegate());
+        inner.refresh_hold(self.status.state());
     }
 
     pub(crate) fn start_new_delivery(&self, delivery: Delivery) {
@@ -240,34 +245,40 @@ impl Consumer {
         size: PayloadSize,
         properties: BasicProperties,
     ) {
-        self.check_new_delivery(
-            self.lock_inner()
-                .handle_content_header_frame(size, properties),
-        );
+        let mut inner = self.lock_inner();
+        let delivery = inner.handle_content_header_frame(size, properties);
+        self.check_new_delivery(&mut inner, delivery);
     }
 
     pub(crate) fn handle_body_frame(&self, remaining_size: PayloadSize, payload: Vec<u8>) {
-        self.check_new_delivery(self.lock_inner().handle_body_frame(remaining_size, payload));
+        let mut inner = self.lock_inner();
+        let delivery = inner.handle_body_frame(remaining_size, payload);
+        self.check_new_delivery(&mut inner, delivery);
     }
 
     pub(crate) fn drop_prefetched_messages(&self) {
-        self.lock_inner()
-            .drop_prefetched_messages(self.status.delegate());
+        let mut inner = self.lock_inner();
+        inner.drop_prefetched_messages(self.status.delegate());
+        inner.refresh_hold(self.status.state());
     }
 
     pub(crate) fn start_cancel(&self) {
         self.status.write().start_cancel();
+        self.refresh_hold();
     }
 
     pub(crate) fn cancel(&self) {
         trace!(consumer_tag=%self.consumer_tag, "cancel");
-        let mut status = self.status.write();
-        self.dispatch(
-            Ok(None),
-            "failed to send cancel to consumer",
-            status.delegate(),
-        );
-        status.cancel();
+        {
+            let mut status = self.status.write();
+            self.dispatch(
+                Ok(None),
+                "failed to send cancel to consumer",
+                status.delegate(),
+            );
+            status.cancel();
+        }
+        self.refresh_hold();
     }
 
     pub(crate) fn send_error(&self, error: Error) {
@@ -277,6 +288,7 @@ impl Consumer {
             "failed to send error to consumer",
             self.status.delegate(),
         );
+        self.refresh_hold();
     }
 
     pub(crate) fn set_error(&self, error: Error) {
@@ -295,16 +307,28 @@ impl Consumer {
     fn next_delivery(&self) -> Option<DeliveryResult> {
         let mut inner = self.lock_inner();
         trace!(consumer_tag=%inner.tag, "consumer poll; acquired inner lock");
-        inner.next_delivery()
+        let delivery = inner.next_delivery();
+        if delivery.is_some() {
+            inner.refresh_hold(self.status.state());
+        }
+        delivery
     }
 
-    fn check_new_delivery(&self, delivery: Option<Delivery>) {
+    /// Whether this consumer holds the connection's reads follows what it buffers and its state:
+    /// see [`Inner::refresh_hold`].
+    fn refresh_hold(&self) {
+        let mut inner = self.lock_inner();
+        inner.refresh_hold(self.status.state());
+    }
+
+    fn check_new_delivery(&self, inner: &mut Inner, delivery: Option<Delivery>) {
         if let Some(delivery) = delivery {
             self.dispatch(
                 Ok(Some(delivery)),
                 "failed to send delivery to consumer",
                 self.status.delegate(),
             );
+            inner.refresh_hold(self.status.state());
         }
     }
 
@@ -350,6 +374,9 @@ struct Inner {
     deliveries_out: Receiver<DeliveryResult>,
     internal_rpc: InternalRPCHandle,
     tag: ShortString,
+    buffer_limit: ConsumerBufferLimit,
+    /// Whether this consumer counts as full in `buffer_limit`, holding the connection's reads.
+    holds_reads: bool,
 }
 
 impl Inner {
@@ -357,13 +384,43 @@ impl Inner {
         consumer_tag: ShortString,
         deliveries_out: Receiver<DeliveryResult>,
         internal_rpc: InternalRPCHandle,
+        buffer_limit: ConsumerBufferLimit,
     ) -> Self {
         Self {
             current_message: None,
             deliveries_out,
             internal_rpc,
             tag: consumer_tag,
+            buffer_limit,
+            holds_reads: false,
         }
+    }
+
+    /// Holds the connection's reads while this consumer is an active stream consumer that
+    /// buffers as many deliveries as the connection's bound allows, and releases them, waking the
+    /// IO loop up, as soon as it buffers fewer or stops being an active stream consumer: once it
+    /// is being cancelled, was cancelled, or has a delegate.
+    fn refresh_hold(&mut self, state: ConsumerState) {
+        let Some(capacity) = self.buffer_limit.capacity() else {
+            return;
+        };
+        let full = state == ConsumerState::Active && self.deliveries_out.len() >= capacity.get();
+        if full == self.holds_reads {
+            return;
+        }
+        self.holds_reads = full;
+        if full {
+            trace!(consumer_tag=%self.tag, "consumer buffer full, holding the connection's reads");
+            self.buffer_limit.hold();
+        } else {
+            trace!(consumer_tag=%self.tag, "consumer buffer has room, releasing the connection's reads");
+            self.release_hold();
+        }
+    }
+
+    fn release_hold(&self) {
+        self.buffer_limit.release();
+        self.internal_rpc.wake_io_loop();
     }
 
     fn reset(&mut self, no_ack: bool, delegate: Option<Arc<dyn ConsumerDelegate>>) {
@@ -422,6 +479,16 @@ impl Inner {
     }
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // The last handle on this consumer is gone: nothing will take what it buffers.
+        if self.holds_reads {
+            self.holds_reads = false;
+            self.release_hold();
+        }
+    }
+}
+
 impl Stream for Consumer {
     type Item = Result<Delivery>;
 
@@ -466,10 +533,11 @@ mod test {
     use crate::{
         ConnectionStatus, ErrorKind, auth::DefaultAuthProvider, frames::Frames,
         heartbeat::Heartbeat, internal_rpc::InternalRPC, runtime, secret_update::SecretUpdate,
-        socket_state::SocketState, uri::AMQPUri,
+        socket_state::SocketState, types::DeliveryTag, uri::AMQPUri,
     };
 
     use std::{
+        num::NonZeroUsize,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -491,7 +559,11 @@ mod test {
         let uri = AMQPUri::default();
         let status = ConnectionStatus::new(&uri);
         let runtime = runtime::default_runtime().unwrap();
-        let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
+        let heartbeat = Heartbeat::new(
+            status.clone(),
+            runtime.clone(),
+            ConsumerBufferLimit::default(),
+        );
         let auth_provider = Arc::new(DefaultAuthProvider::new(&uri));
         let secret_update = SecretUpdate::new(status.clone(), runtime.clone(), auth_provider);
         let socket_state = SocketState::default();
@@ -509,7 +581,162 @@ mod test {
             queue.into(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
+            ConsumerBufferLimit::default(),
         )
+    }
+
+    fn create_bounded_consumer(limit: ConsumerBufferLimit) -> (Consumer, SocketState) {
+        let uri = AMQPUri::default();
+        let status = ConnectionStatus::new(&uri);
+        let runtime = runtime::default_runtime().unwrap();
+        let heartbeat = Heartbeat::new(status.clone(), runtime.clone(), limit.clone());
+        let auth_provider = Arc::new(DefaultAuthProvider::new(&uri));
+        let secret_update = SecretUpdate::new(status.clone(), runtime.clone(), auth_provider);
+        let socket_state = SocketState::default();
+        let internal_rpc = InternalRPC::new(
+            runtime,
+            heartbeat,
+            secret_update,
+            Frames::default(),
+            socket_state.handle(),
+        );
+        let consumer = Consumer::new(
+            ShortString::from("bounded-consumer"),
+            internal_rpc.handle(),
+            None,
+            "test".into(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+            limit,
+        );
+        (consumer, socket_state)
+    }
+
+    fn bounded(capacity: usize) -> ConsumerBufferLimit {
+        ConsumerBufferLimit::new(NonZeroUsize::new(capacity))
+    }
+
+    /// The IO loop hands `consumer` a complete delivery with an empty body.
+    fn deliver(consumer: &Consumer, delivery_tag: DeliveryTag) {
+        consumer.start_new_delivery(Delivery::new(
+            1,
+            delivery_tag,
+            "".into(),
+            "".into(),
+            false,
+            None,
+            ErrorHolder::default(),
+        ));
+        consumer.handle_content_header_frame(0, BasicProperties::default());
+    }
+
+    fn take(consumer: &mut Consumer) -> Poll<Option<Result<Delivery>>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        Pin::new(&mut consumer.next()).poll(&mut cx)
+    }
+
+    #[test]
+    fn a_full_consumer_holds_the_reads_until_the_application_takes_a_delivery() {
+        let limit = bounded(2);
+        let (mut consumer, socket_state) = create_bounded_consumer(limit.clone());
+
+        deliver(&consumer, 1);
+        assert!(!limit.holds_reads(), "one delivery leaves room for another");
+        deliver(&consumer, 2);
+        assert!(limit.holds_reads(), "two deliveries fill a buffer of two");
+
+        let wakeups = socket_state.pending_events();
+        assert!(matches!(take(&mut consumer), Poll::Ready(Some(Ok(_)))));
+        assert!(!limit.holds_reads(), "taking a delivery makes room");
+        assert_eq!(
+            socket_state.pending_events(),
+            wakeups + 1,
+            "the IO loop is woken up to read again"
+        );
+
+        deliver(&consumer, 3);
+        assert!(
+            limit.holds_reads(),
+            "the next delivery fills the buffer again"
+        );
+    }
+
+    #[test]
+    fn a_consumer_being_cancelled_releases_the_reads() {
+        let limit = bounded(1);
+        let (consumer, _socket_state) = create_bounded_consumer(limit.clone());
+        deliver(&consumer, 1);
+        assert!(limit.holds_reads());
+
+        consumer.start_cancel();
+        assert!(
+            !limit.holds_reads(),
+            "the connection must read on to receive the cancellation's reply"
+        );
+        deliver(&consumer, 2);
+        assert!(
+            !limit.holds_reads(),
+            "deliveries sent before the cancellation completed do not hold the reads"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_consumer_releases_the_reads() {
+        let limit = bounded(1);
+        let (consumer, _socket_state) = create_bounded_consumer(limit.clone());
+        deliver(&consumer, 1);
+        assert!(limit.holds_reads());
+
+        consumer.cancel();
+        assert!(!limit.holds_reads());
+    }
+
+    #[test]
+    fn a_consumer_whose_buffer_was_dropped_releases_the_reads() {
+        let limit = bounded(1);
+        let (consumer, _socket_state) = create_bounded_consumer(limit.clone());
+        deliver(&consumer, 1);
+        assert!(limit.holds_reads());
+
+        consumer.drop_prefetched_messages();
+        assert!(!limit.holds_reads());
+    }
+
+    #[test]
+    fn dropping_a_full_consumer_releases_the_reads() {
+        let limit = bounded(1);
+        let (consumer, socket_state) = create_bounded_consumer(limit.clone());
+        deliver(&consumer, 1);
+        assert!(limit.holds_reads());
+
+        let wakeups = socket_state.pending_events();
+        drop(consumer);
+        assert!(!limit.holds_reads(), "nothing will take what it buffered");
+        assert_eq!(socket_state.pending_events(), wakeups + 1);
+    }
+
+    #[test]
+    fn a_full_consumer_holds_the_reads_while_any_other_consumer_is_full() {
+        let limit = bounded(1);
+        let (mut first, _first_socket) = create_bounded_consumer(limit.clone());
+        let (mut second, _second_socket) = create_bounded_consumer(limit.clone());
+        deliver(&first, 1);
+        deliver(&second, 1);
+
+        assert!(matches!(take(&mut first), Poll::Ready(Some(Ok(_)))));
+        assert!(limit.holds_reads(), "the second consumer is still full");
+        assert!(matches!(take(&mut second), Poll::Ready(Some(Ok(_)))));
+        assert!(!limit.holds_reads());
+    }
+
+    #[test]
+    fn an_unbounded_consumer_never_holds_the_reads() {
+        let limit = ConsumerBufferLimit::default();
+        let (consumer, _socket_state) = create_bounded_consumer(limit.clone());
+        for delivery_tag in 1..=1_000 {
+            deliver(&consumer, delivery_tag);
+        }
+        assert!(!limit.holds_reads());
     }
 
     #[test]

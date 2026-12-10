@@ -10,6 +10,7 @@ use crate::{
     connection_closer::ConnectionCloser,
     connection_step::ConnectionStep,
     consumer::Consumer,
+    consumer_buffer_limit::ConsumerBufferLimit,
     consumers::Consumers,
     events::EventsSender,
     frames::{ExpectedReply, Frames},
@@ -137,6 +138,7 @@ pub struct Channel {
     channel_closer: Option<Arc<ChannelCloser>>,
     _connection_closer: Option<Arc<ConnectionCloser>>,
     recovery_config: RecoveryConfig,
+    consumer_buffers: ConsumerBufferLimit,
 }
 
 impl PartialEq for Channel {
@@ -173,6 +175,7 @@ impl Channel {
         connection_closer: Option<Arc<ConnectionCloser>>,
         recovery_config: RecoveryConfig,
         events_sender: EventsSender,
+        consumer_buffers: ConsumerBufferLimit,
     ) -> Channel {
         let returned_messages = ReturnedMessages::default();
         let status = ChannelStatus::new(channel_id, internal_rpc.clone());
@@ -203,6 +206,7 @@ impl Channel {
             channel_closer,
             _connection_closer: connection_closer,
             recovery_config,
+            consumer_buffers,
         }
     }
 
@@ -1333,6 +1337,7 @@ impl Channel {
                 queue,
                 options,
                 arguments,
+                self.consumer_buffers.clone(),
             )
         });
         self.consumers

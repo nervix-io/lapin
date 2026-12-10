@@ -37,6 +37,12 @@ pub(crate) struct InternalRPCHandle {
 }
 
 impl InternalRPCHandle {
+    /// Wake the IO loop up, so that it looks again at what it can do, such as reading once a
+    /// full consumer has room again.
+    pub(crate) fn wake_io_loop(&self) {
+        self.waker.wake();
+    }
+
     pub(crate) fn basic_ack(
         &self,
         channel_id: ChannelId,
@@ -770,7 +776,11 @@ mod tests {
         status.set_state(ConnectionState::Connected);
         let frames = Frames::default();
         let socket_state = SocketState::default();
-        let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
+        let heartbeat = Heartbeat::new(
+            status.clone(),
+            runtime.clone(),
+            configuration.consumer_buffers.clone(),
+        );
         let secret_update = SecretUpdate::new(
             status.clone(),
             runtime.clone(),

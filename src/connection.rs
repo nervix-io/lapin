@@ -273,7 +273,11 @@ impl Connection {
         let status = ConnectionStatus::new(&uri);
         let frames = Frames::default();
         let socket_state = SocketState::default();
-        let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
+        let heartbeat = Heartbeat::new(
+            status.clone(),
+            runtime.clone(),
+            configuration.consumer_buffers.clone(),
+        );
         let secret_update = SecretUpdate::new(
             status.clone(),
             runtime.clone(),
@@ -499,7 +503,11 @@ mod tests {
         let status = ConnectionStatus::new(&uri);
         let frames = Frames::default();
         let socket_state = SocketState::default();
-        let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
+        let heartbeat = Heartbeat::new(
+            status.clone(),
+            runtime.clone(),
+            configuration.consumer_buffers.clone(),
+        );
         let secret_update = SecretUpdate::new(
             status.clone(),
             runtime.clone(),
@@ -822,6 +830,7 @@ mod tests {
             queue_name.clone(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
+            conn.configuration.consumer_buffers.clone(),
         );
         if let Some(c) = channels.get(channel.id()) {
             c.register_consumer(consumer_tag.clone(), consumer);
@@ -888,6 +897,7 @@ mod tests {
             queue_name.clone(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
+            conn.configuration.consumer_buffers.clone(),
         );
         if let Some(c) = channels.get(channel.id()) {
             c.register_consumer(consumer_tag.clone(), consumer);

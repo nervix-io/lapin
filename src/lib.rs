@@ -193,6 +193,7 @@ mod connection_properties;
 mod connection_status;
 mod connection_step;
 mod consumer;
+mod consumer_buffer_limit;
 mod consumer_canceler;
 mod consumer_status;
 mod consumers;
