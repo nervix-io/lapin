@@ -67,6 +67,12 @@ impl SocketState {
         self.handle.clone()
     }
 
+    /// How many events, wake-ups included, wait for the IO loop.
+    #[cfg(test)]
+    pub(crate) fn pending_events(&self) -> usize {
+        self.events.len()
+    }
+
     pub(crate) fn handle_read_poll(&mut self, poll: Poll<usize>) -> Option<usize> {
         match poll {
             Poll::Ready(sz) => Some(sz),

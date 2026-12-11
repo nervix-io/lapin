@@ -3,6 +3,7 @@ use crate::{
     ConnectionStatus, Error, ErrorKind, PromiseResolver, Result,
     configuration::{NegotiatedConfig, RecoveryConfig},
     connection_closer::ConnectionCloser,
+    consumer_buffer_limit::ConsumerBufferLimit,
     events::{Events, EventsSender},
     frames::Frames,
     id_sequence::IdSequence,
@@ -45,6 +46,7 @@ impl Channels {
             configuration.negotiated_config.clone(),
             configuration.recovery_config(),
             waker,
+            configuration.consumer_buffers.clone(),
         );
         let channel0 = inner.create_channel(
             0,
@@ -66,6 +68,11 @@ impl Channels {
             connection_killswitch: KillSwitch::default(),
             events,
         }
+    }
+
+    /// The bound on what each consumer of the connection buffers, and whether it holds reads.
+    pub(crate) fn consumer_buffers(&self) -> &ConsumerBufferLimit {
+        &self.configuration.consumer_buffers
     }
 
     pub(crate) fn create(&self, connection_closer: Arc<ConnectionCloser>) -> Result<Channel> {
@@ -327,6 +334,7 @@ struct Inner {
     configuration: NegotiatedConfig,
     recovery_config: RecoveryConfig,
     waker: SocketStateHandle,
+    consumer_buffers: ConsumerBufferLimit,
 }
 
 impl Inner {
@@ -334,6 +342,7 @@ impl Inner {
         configuration: NegotiatedConfig,
         recovery_config: RecoveryConfig,
         waker: SocketStateHandle,
+        consumer_buffers: ConsumerBufferLimit,
     ) -> Self {
         Self {
             channels: HashMap::default(),
@@ -341,6 +350,7 @@ impl Inner {
             configuration,
             recovery_config,
             waker,
+            consumer_buffers,
         }
     }
 
@@ -364,6 +374,7 @@ impl Inner {
             connection_closer,
             self.recovery_config,
             events_sender,
+            self.consumer_buffers.clone(),
         )
     }
 

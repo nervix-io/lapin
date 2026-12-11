@@ -1,6 +1,7 @@
 use crate::{
     ConnectionProperties, Error,
     auth::{AuthProvider, DefaultAuthProvider},
+    consumer_buffer_limit::ConsumerBufferLimit,
     protocol,
     types::{ChannelId, FieldTable, FrameSize, Heartbeat, ShortString},
     uri::AMQPUri,
@@ -23,6 +24,7 @@ pub struct Configuration {
     pub(crate) backoff: ExponentialBuilder,
     pub(crate) negotiated_config: NegotiatedConfig,
     pub(crate) auto_recover: bool,
+    pub(crate) consumer_buffers: ConsumerBufferLimit,
 }
 
 // A zero URI frame_max means no requested cap. Keep that case bounded so a
@@ -37,6 +39,7 @@ impl Configuration {
             auth_provider,
             backoff,
             auto_recover,
+            max_buffered_deliveries,
             ..
         } = options;
         Self {
@@ -46,6 +49,7 @@ impl Configuration {
             backoff,
             negotiated_config: NegotiatedConfig::new(uri),
             auto_recover,
+            consumer_buffers: ConsumerBufferLimit::new(max_buffered_deliveries),
         }
     }
 
@@ -81,6 +85,7 @@ impl Clone for Configuration {
             backoff: self.backoff,
             negotiated_config: self.negotiated_config.clone(),
             auto_recover: self.auto_recover,
+            consumer_buffers: self.consumer_buffers.clone(),
         }
     }
 }

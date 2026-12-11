@@ -4,6 +4,7 @@ use crate::{
 };
 use backon::ExponentialBuilder;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Configuration for establishing a [`Connection`] to the broker.
@@ -31,6 +32,7 @@ pub struct ConnectionProperties {
     pub(crate) auth_provider: Option<Arc<dyn AuthProvider>>,
     pub(crate) backoff: ExponentialBuilder,
     pub(crate) auto_recover: bool,
+    pub(crate) max_buffered_deliveries: Option<NonZeroUsize>,
     backoff_configured: bool,
 }
 
@@ -42,6 +44,7 @@ impl Default for ConnectionProperties {
             auth_provider: None,
             backoff: ExponentialBuilder::default().with_max_times(0 /* no retry by default */),
             auto_recover: false,
+            max_buffered_deliveries: None,
             backoff_configured: false,
         }
     }
@@ -130,6 +133,32 @@ impl ConnectionProperties {
         }
         self
     }
+
+    /// Stop reading from the connection while one of its consumers holds `capacity` deliveries
+    /// that the application has not taken yet, and read on as soon as it takes one.
+    ///
+    /// A consumer buffers what the server sends it until the application takes it. With manual
+    /// acknowledgements, [`Channel::basic_qos`] bounds that, but nothing bounds a consumer with
+    /// automatic acknowledgements (`no_ack`): the server sends it every message as fast as the
+    /// network allows, and RabbitMQ does not let a client pause a channel with `Channel.Flow`.
+    /// With this bound, a consumer that falls behind makes the connection stop reading, so TCP
+    /// flow control holds the server back and the messages it has not sent stay in the queue.
+    ///
+    /// While reading is stopped, the connection still sends its heartbeats and does not take the
+    /// frames it leaves unread for a silent server. Every channel of the connection waits for
+    /// the full consumer, so a consumer that is never read stops the whole connection: give such
+    /// consumers a connection of their own. Consumers with a delegate and consumers being
+    /// cancelled never stop the connection, and a closing connection always reads, so that its
+    /// close completes.
+    ///
+    /// Without this setting, consumers buffer without a bound.
+    ///
+    /// [`Channel::basic_qos`]: crate::Channel::basic_qos
+    #[must_use]
+    pub fn with_max_buffered_deliveries(mut self, capacity: NonZeroUsize) -> Self {
+        self.max_buffered_deliveries = Some(capacity);
+        self
+    }
 }
 
 impl fmt::Debug for ConnectionProperties {
@@ -139,6 +168,7 @@ impl fmt::Debug for ConnectionProperties {
             .field("client_properties", &self.client_properties)
             .field("backoff", &self.backoff)
             .field("auto_recover", &self.auto_recover)
+            .field("max_buffered_deliveries", &self.max_buffered_deliveries)
             .finish()
     }
 }

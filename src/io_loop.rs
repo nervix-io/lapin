@@ -166,11 +166,22 @@ impl<
     }
 
     fn can_read(&mut self) -> bool {
-        self.socket_state.readable() && self.receive_buffer.available_space() > 0
+        !self.reads_held()
+            && self.socket_state.readable()
+            && self.receive_buffer.available_space() > 0
     }
 
     fn can_parse(&self) -> bool {
-        self.receive_buffer.available_data() > 0
+        !self.reads_held() && self.receive_buffer.available_data() > 0
+    }
+
+    /// Whether a consumer buffers as many deliveries as the connection allows, so that the loop
+    /// leaves the frames it holds unparsed and the socket unread until the application takes
+    /// one, and TCP flow control holds the server back. The consumer wakes the loop up once it
+    /// has room. Only an open connection holds its reads: a connection that is being closed or
+    /// recovered reads on, so that its close or its handshake completes.
+    fn reads_held(&self) -> bool {
+        self.connection_status.connected() && self.channels.consumer_buffers().holds_reads()
     }
 
     fn frame_limit(&self) -> usize {
@@ -855,6 +866,39 @@ mod tests {
 
     type TestKit = runtime::DefaultRuntimeKit;
 
+    #[test]
+    fn a_full_consumer_holds_an_open_connections_reads_but_not_a_closing_ones() {
+        let properties = ConnectionProperties::default()
+            .with_max_buffered_deliveries(std::num::NonZeroUsize::MIN);
+        let (mut io_loop, _rpc, channels) =
+            test_io_loop(AMQPUri::default(), properties, ConnectionState::Connected);
+        assert!(io_loop.can_read());
+
+        channels.consumer_buffers().hold();
+        assert!(io_loop.reads_held());
+        assert!(
+            !io_loop.can_read(),
+            "a full consumer stops the socket from being read"
+        );
+        assert!(!io_loop.can_parse());
+
+        io_loop
+            .connection_status
+            .set_state(ConnectionState::Closing);
+        assert!(
+            !io_loop.reads_held(),
+            "a closing connection reads on, so that its close completes"
+        );
+        assert!(io_loop.can_read());
+
+        io_loop
+            .connection_status
+            .set_state(ConnectionState::Connected);
+        channels.consumer_buffers().release();
+        assert!(!io_loop.reads_held());
+        assert!(io_loop.can_read());
+    }
+
     /// An IO loop whose connection is in `state`, with a dispatcher that is
     /// created but not started.
     #[allow(clippy::type_complexity)]
@@ -883,7 +927,11 @@ mod tests {
         let frames = Frames::default();
         let socket_state = SocketState::default();
         let handle = socket_state.handle();
-        let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
+        let heartbeat = Heartbeat::new(
+            status.clone(),
+            runtime.clone(),
+            configuration.consumer_buffers.clone(),
+        );
         let secret_update = SecretUpdate::new(
             status.clone(),
             runtime.clone(),
