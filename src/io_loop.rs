@@ -445,7 +445,13 @@ impl<
             has_data=%self.has_data(),
             "io_loop do_run",
         );
-        if !self.can_read() && !self.can_write() && self.should_continue(connection_killswitch) {
+        // Frames left unparsed while a consumer was full are parsed as soon as it has room, even
+        // when the socket has nothing new: its wake-up may already be drained above.
+        if !self.can_read()
+            && !self.can_write()
+            && !self.can_parse()
+            && self.should_continue(connection_killswitch)
+        {
             trace!("io_loop cannot do anything for now, waiting for socket events.");
             self.socket_state.wait();
         }
@@ -1026,6 +1032,96 @@ mod tests {
             Some(Ok(()))
         ));
         assert!(io_loop.connection_status.closed());
+    }
+
+    /// A transport the server sent nothing more on, which accepts no write.
+    struct IdleTransport;
+
+    impl AsyncRead for IdleTransport {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for IdleTransport {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn frames_read_before_a_consumer_filled_up_are_parsed_once_it_has_room_without_a_socket_event()
+    {
+        let properties = ConnectionProperties::default()
+            .with_max_buffered_deliveries(std::num::NonZeroUsize::MIN);
+        let (mut io_loop, _rpc, channels) =
+            test_io_loop(AMQPUri::default(), properties, ConnectionState::Connected);
+        io_loop
+            .configuration
+            .negotiate(0, crate::protocol::constants::FRAME_MIN_SIZE, 0);
+        // A transport past its handshake, whose setup queues nothing more for the loop.
+        io_loop.status = Status::Connected;
+        io_loop.handshake_done = true;
+        // The socket was read dry: it reports nothing more until the server sends again.
+        assert_eq!(io_loop.socket_state.handle_read_poll(Poll::Pending), None);
+        // Two frames the loop read before a consumer filled up, and left unparsed.
+        let heartbeat = [8, 0, 0, 0, 0, 0, 0, 0xCE];
+        io::Write::write_all(&mut &mut io_loop.receive_buffer, &heartbeat).unwrap();
+        io::Write::write_all(&mut &mut io_loop.receive_buffer, &heartbeat).unwrap();
+        // The consumer has room again before the loop runs, so the run drains its wake-up.
+        channels.consumer_buffers().hold();
+        channels.consumer_buffers().release();
+        let handle = io_loop.socket_state.handle();
+        handle.wake();
+
+        let readable_waker = io_loop.socket_state.readable_waker();
+        let writable_waker = io_loop.socket_state.writable_waker();
+        let epoch = KillSwitch::default();
+        let worker = std::thread::spawn(move || {
+            let mut stream = IdleTransport;
+            let result = io_loop.run(
+                Pin::new(&mut stream),
+                &mut Context::from_waker(&readable_waker),
+                &mut Context::from_waker(&writable_waker),
+                &epoch,
+            );
+            (result, io_loop)
+        });
+        let started = std::time::Instant::now();
+        while !worker.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let parsed_without_an_event = worker.is_finished();
+        // A loop that waits for a socket event instead never gets one here: wake it, so that the
+        // test reports rather than hangs.
+        while !worker.is_finished() {
+            handle.wake();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (result, io_loop) = worker.join().unwrap();
+        result.unwrap();
+        assert!(
+            parsed_without_an_event,
+            "the loop parses the frames it holds once the consumer has room, without waiting for \
+             the socket"
+        );
+        assert_eq!(io_loop.receive_buffer.available_data(), 0);
     }
 
     struct EofTransport {
