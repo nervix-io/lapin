@@ -134,8 +134,9 @@ impl ConnectionProperties {
         self
     }
 
-    /// Stop reading from the connection while one of its consumers holds `capacity` deliveries
-    /// that the application has not taken yet, and read on as soon as it takes one.
+    /// Stop reading from the connection once one of its consumers holds `capacity` deliveries
+    /// that the application has not taken yet, and read on once it took half of them, rounded
+    /// up: one of one or of two, two of three or of four.
     ///
     /// A consumer buffers what the server sends it until the application takes it. With manual
     /// acknowledgements, [`Channel::basic_qos`] bounds that, but nothing bounds a consumer with
@@ -143,6 +144,9 @@ impl ConnectionProperties {
     /// network allows, and RabbitMQ does not let a client pause a channel with `Channel.Flow`.
     /// With this bound, a consumer that falls behind makes the connection stop reading, so TCP
     /// flow control holds the server back and the messages it has not sent stay in the queue.
+    /// Reading on only once half the buffer is free lets the connection parse that half in one
+    /// go rather than wake up for every delivery taken, so a bound of a few deliveries reads as
+    /// fast as no bound, while a bound of one wakes the connection up for each delivery.
     ///
     /// While reading is stopped, the connection still sends its heartbeats and does not take the
     /// frames it leaves unread for a silent server. Every channel of the connection waits for
