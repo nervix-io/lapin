@@ -42,18 +42,18 @@ impl ConsumerBufferLimit {
         self.inner.capacity
     }
 
-    /// Whether some consumer buffers as many deliveries as the bound allows.
+    /// Whether some consumer filled its buffer and the application has not taken half of it yet.
     pub(crate) fn holds_reads(&self) -> bool {
         self.inner.full_consumers.load(Ordering::Acquire) > 0
     }
 
-    /// One more consumer buffers as many deliveries as the bound allows.
+    /// One more consumer filled its buffer.
     pub(crate) fn hold(&self) {
         self.inner.full_consumers.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// A consumer that was full no longer is. Each call follows one call to [`Self::hold`] by
-    /// the same consumer.
+    /// A consumer that filled its buffer has room again. Each call follows one call to
+    /// [`Self::hold`] by the same consumer.
     pub(crate) fn release(&self) {
         self.inner.full_consumers.fetch_sub(1, Ordering::AcqRel);
     }

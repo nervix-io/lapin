@@ -396,15 +396,23 @@ impl Inner {
         }
     }
 
-    /// Holds the connection's reads while this consumer is an active stream consumer that
+    /// Holds the connection's reads once this consumer is an active stream consumer that
     /// buffers as many deliveries as the connection's bound allows, and releases them, waking the
-    /// IO loop up, as soon as it buffers fewer or stops being an active stream consumer: once it
-    /// is being cancelled, was cancelled, or has a delegate.
+    /// IO loop up, once the application took half of them (rounded up), or as soon as it stops
+    /// being an active stream consumer: once it is being cancelled, was cancelled, or has a
+    /// delegate. Reading on only after half the buffer is free lets the IO loop parse that half
+    /// in one go, instead of waking up for every delivery the application takes.
     fn refresh_hold(&mut self, state: ConsumerState) {
         let Some(capacity) = self.buffer_limit.capacity() else {
             return;
         };
-        let full = state == ConsumerState::Active && self.deliveries_out.len() >= capacity.get();
+        let buffered = self.deliveries_out.len();
+        let full = state == ConsumerState::Active
+            && if self.holds_reads {
+                buffered > capacity.get() / 2
+            } else {
+                buffered >= capacity.get()
+            };
         if full == self.holds_reads {
             return;
         }
@@ -659,6 +667,42 @@ mod test {
             limit.holds_reads(),
             "the next delivery fills the buffer again"
         );
+    }
+
+    #[test]
+    fn a_full_consumer_reads_on_once_the_application_took_half_of_its_buffer() {
+        let limit = bounded(4);
+        let (mut consumer, socket_state) = create_bounded_consumer(limit.clone());
+        for delivery_tag in 1..=4 {
+            deliver(&consumer, delivery_tag);
+        }
+        assert!(limit.holds_reads(), "four deliveries fill a buffer of four");
+
+        let wakeups = socket_state.pending_events();
+        assert!(matches!(take(&mut consumer), Poll::Ready(Some(Ok(_)))));
+        assert!(
+            limit.holds_reads(),
+            "three of four deliveries still wait for the application"
+        );
+        assert_eq!(socket_state.pending_events(), wakeups);
+        assert!(matches!(take(&mut consumer), Poll::Ready(Some(Ok(_)))));
+        assert!(
+            !limit.holds_reads(),
+            "the application took half of the buffer: the connection reads on"
+        );
+        assert_eq!(
+            socket_state.pending_events(),
+            wakeups + 1,
+            "the IO loop is woken up once for the half"
+        );
+
+        deliver(&consumer, 5);
+        assert!(
+            !limit.holds_reads(),
+            "three deliveries leave room in a buffer of four"
+        );
+        deliver(&consumer, 6);
+        assert!(limit.holds_reads(), "the buffer is full again");
     }
 
     #[test]
