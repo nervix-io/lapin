@@ -55,6 +55,10 @@ Lapin is an async AMQP 0.9.1 client. The core abstraction is a `Connection` (one
 - State machine: `Initial → Connected → Stop`.
 - With `ConnectionProperties::with_max_buffered_deliveries`, an open connection neither parses nor reads while one of its stream consumers buffers that many deliveries the application has not taken (`reads_held`), so TCP flow control holds the server back. `ConsumerBufferLimit` (`consumer_buffer_limit.rs`) counts the full consumers; a consumer marks itself full or not under its own lock after each delivery, take and state change, and once full stays full until the application took half its buffer (rounded up), then wakes the loop up, so that the loop parses that half in one go. The loop never waits for a socket event while it holds frames it may parse. Consumers with a delegate or being cancelled never hold the reads, a closing or recovering connection always reads, and the heartbeat does not count the unread frames as a silent server.
 
+**Consumers (`consumer.rs`, `message.rs`)**
+- A consumer assembles each delivery's body as its frames arrive (`IncomingDelivery::Assembling`) and hands the complete delivery to its stream or delegate through one `dispatch`.
+- With `ConnectionProperties::with_max_delivery_size`, a consumer refuses a delivery whose content header announces a larger body (`IncomingDelivery::Refused`): it drops each body frame as it arrives, so it never holds more than one frame of it, and once the last frame has passed it dispatches `ErrorKind::DeliveryTooLarge` in the delivery's place. The error carries an `OversizedDelivery` (tag, envelope, properties, announced size, limit and acker), keeps the delivery's order, takes its place in the bounded consumer buffer, and, unlike other consumer errors, does not end the consumer. `basic_get` and returned messages are not limited.
+
 **Internal RPC (`internal_rpc.rs`)**
 - `InternalRPCHandle` (cloneable `flume` sender) lets channels submit commands (Ack, Nack, Reject, CreateChannel, CloseChannel, …) to the IO loop without shared mutable state.
 - `InternalRPC` (receiver side) processes the command queue inside the IO loop.

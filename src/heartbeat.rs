@@ -190,7 +190,7 @@ mod tests {
         let status = ConnectionStatus::new(&uri);
         status.set_state(ConnectionState::Connected);
         let runtime = runtime::default_runtime().unwrap();
-        let limit = ConsumerBufferLimit::new(NonZeroUsize::new(1));
+        let limit = ConsumerBufferLimit::new(NonZeroUsize::new(1), None);
         let heartbeat = Heartbeat::new(status.clone(), runtime.clone(), limit.clone());
         let secret_update = SecretUpdate::new(
             status.clone(),

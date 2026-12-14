@@ -497,9 +497,15 @@ mod tests {
     }
 
     fn create_connection_with_frames() -> (Connection, Channels, InternalRPCHandle, Frames) {
+        create_connection_with_properties(ConnectionProperties::default())
+    }
+
+    fn create_connection_with_properties(
+        properties: ConnectionProperties,
+    ) -> (Connection, Channels, InternalRPCHandle, Frames) {
         let uri = AMQPUri::default();
         let runtime = runtime::default_runtime().unwrap();
-        let configuration = Configuration::new(&uri, ConnectionProperties::default());
+        let configuration = Configuration::new(&uri, properties);
         let status = ConnectionStatus::new(&uri);
         let frames = Frames::default();
         let socket_state = SocketState::default();
@@ -875,6 +881,96 @@ mod tests {
             channels.handle_frame(body_frame).unwrap();
             assert!(channel.status().connected());
         }
+    }
+
+    /// A delivery whose content header announces more than the connection's maximum delivery
+    /// size is read past frame by frame: the consumer yields its refusal in its place, and the
+    /// next delivery on the channel arrives as usual.
+    #[test]
+    fn basic_consume_refuses_a_payload_above_the_maximum_delivery_size() {
+        let _ = tracing_subscriber::fmt::try_init();
+
+        use crate::{Error, consumer::Consumer, message::Delivery};
+        use futures_lite::stream::StreamExt;
+        use std::{
+            num::NonZeroUsize,
+            pin::Pin,
+            task::{Context, Waker},
+        };
+
+        let (conn, channels, internal_rpc, _) = create_connection_with_properties(
+            ConnectionProperties::default().with_max_delivery_size(NonZeroUsize::new(4).unwrap()),
+        );
+        conn.configuration.negotiated_config.set_channel_max(2047);
+        let channel = channels.create(conn.closer.clone()).unwrap();
+        channel.set_state(ChannelState::Connected);
+        let queue_name = ShortString::from("consumed");
+        let consumer_tag = ShortString::from("consumer-tag");
+        let mut consumer = Consumer::new(
+            consumer_tag.clone(),
+            internal_rpc,
+            None,
+            queue_name.clone(),
+            BasicConsumeOptions::default(),
+            FieldTable::default(),
+            conn.configuration.consumer_buffers.clone(),
+        );
+        if let Some(c) = channels.get(channel.id()) {
+            c.register_consumer(consumer_tag.clone(), consumer.clone());
+            c.register_queue(queue_name.clone(), Default::default(), Default::default());
+        }
+        let deliver = |delivery_tag, frames: &[&[u8]]| {
+            let method = AMQPClass::Basic(basic::AMQPMethod::Deliver(basic::Deliver {
+                consumer_tag: consumer_tag.clone(),
+                delivery_tag,
+                redelivered: false,
+                exchange: "".into(),
+                routing_key: queue_name.clone(),
+            }));
+            channels
+                .handle_frame(AMQPFrame::Method(channel.id(), method))
+                .unwrap();
+            let body_size = frames.iter().map(|frame| frame.len()).sum::<usize>();
+            channels
+                .handle_frame(AMQPFrame::Header(
+                    channel.id(),
+                    AMQPContentHeader {
+                        class_id: 60,
+                        body_size: body_size.try_into().unwrap(),
+                        properties: BasicProperties::default(),
+                    },
+                ))
+                .unwrap();
+            for frame in frames {
+                channels
+                    .handle_frame(AMQPFrame::Body(channel.id(), frame.to_vec()))
+                    .unwrap();
+            }
+        };
+        let mut next = || -> Poll<Option<Result<Delivery>>> {
+            let mut cx = Context::from_waker(Waker::noop());
+            Pin::new(&mut consumer.next()).poll(&mut cx)
+        };
+
+        deliver(1, &[b"abcde", b"fghij"]);
+        deliver(2, &[b"{}"]);
+        assert!(channel.status().connected());
+
+        let Poll::Ready(Some(Err(error))) = next() else {
+            panic!("the consumer yields the refusal first");
+        };
+        let ErrorKind::DeliveryTooLarge(refused) = error.kind() else {
+            panic!("the consumer refused the first delivery for its size, not {error}");
+        };
+        assert_eq!(refused.delivery_tag, 1);
+        assert_eq!(refused.body_size, 10);
+        assert_eq!(refused.limit.get(), 4);
+        assert!(!Error::can_be_recovered(&error));
+        let Poll::Ready(Some(Ok(delivery))) = next() else {
+            panic!("the next delivery arrives after the refusal");
+        };
+        assert_eq!(delivery.delivery_tag, 2);
+        assert_eq!(delivery.data, b"{}");
     }
 
     #[test]
