@@ -315,6 +315,16 @@ mod equality_tests {
             Error::from(ErrorKind::SerialisationError(Arc::new(
                 GenError::BufferTooSmall(1),
             ))),
+            Error::from(ErrorKind::DeliveryTooLarge(Box::new(
+                OversizedDelivery::mock(
+                    1,
+                    "".into(),
+                    "orders".into(),
+                    false,
+                    2,
+                    std::num::NonZeroUsize::MIN,
+                ),
+            ))),
         ];
         for error in errors {
             assert_eq!(error, error.clone());
