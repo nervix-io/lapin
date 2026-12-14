@@ -40,6 +40,7 @@ impl Configuration {
             backoff,
             auto_recover,
             max_buffered_deliveries,
+            max_delivery_size,
             ..
         } = options;
         Self {
@@ -49,7 +50,7 @@ impl Configuration {
             backoff,
             negotiated_config: NegotiatedConfig::new(uri),
             auto_recover,
-            consumer_buffers: ConsumerBufferLimit::new(max_buffered_deliveries),
+            consumer_buffers: ConsumerBufferLimit::new(max_buffered_deliveries, max_delivery_size),
         }
     }
 

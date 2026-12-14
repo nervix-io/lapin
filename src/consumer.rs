@@ -1,5 +1,5 @@
 use crate::{
-    BasicProperties, Error, Result,
+    BasicProperties, Error, ErrorKind, Result,
     channel_closer::ChannelCloser,
     consumer_buffer_limit::ConsumerBufferLimit,
     consumer_canceler::ConsumerCanceler,
@@ -17,6 +17,7 @@ use futures_core::stream::Stream;
 use std::{
     fmt,
     future::{self, Future},
+    num::NonZeroUsize,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll},
@@ -237,7 +238,7 @@ impl Consumer {
     }
 
     pub(crate) fn start_new_delivery(&self, delivery: Delivery) {
-        self.lock_inner().current_message = Some(delivery);
+        self.lock_inner().current_message = Some(IncomingDelivery::Assembling(delivery));
     }
 
     pub(crate) fn handle_content_header_frame(
@@ -321,10 +322,12 @@ impl Consumer {
         inner.refresh_hold(self.status.state());
     }
 
-    fn check_new_delivery(&self, inner: &mut Inner, delivery: Option<Delivery>) {
+    /// Hands a delivery whose content is complete to the application: the delivery itself, or
+    /// the [`ErrorKind::DeliveryTooLarge`] that stands in for one this consumer refused.
+    fn check_new_delivery(&self, inner: &mut Inner, delivery: Option<DeliveryResult>) {
         if let Some(delivery) = delivery {
             self.dispatch(
-                Ok(Some(delivery)),
+                delivery,
                 "failed to send delivery to consumer",
                 self.status.delegate(),
             );
@@ -369,8 +372,28 @@ impl Drop for Consumer {
     }
 }
 
+/// The delivery whose content a consumer is receiving.
+#[derive(Debug)]
+enum IncomingDelivery {
+    /// Its body is assembled as its frames arrive.
+    Assembling(Delivery),
+    /// Its content header announced a body of `body_size` bytes, larger than the connection's
+    /// `limit`: each of its frames is dropped as it arrives, and the consumer yields an
+    /// [`ErrorKind::DeliveryTooLarge`] once the last one has passed.
+    Refused {
+        delivery: Delivery,
+        body_size: PayloadSize,
+        limit: NonZeroUsize,
+    },
+}
+
+/// Whether a body of `body_size` bytes is larger than `limit`.
+fn exceeds(body_size: PayloadSize, limit: NonZeroUsize) -> bool {
+    PayloadSize::try_from(limit.get()).is_ok_and(|limit| body_size > limit)
+}
+
 struct Inner {
-    current_message: Option<Delivery>,
+    current_message: Option<IncomingDelivery>,
     deliveries_out: Receiver<DeliveryResult>,
     internal_rpc: InternalRPCHandle,
     tag: ShortString,
@@ -442,35 +465,77 @@ impl Inner {
         self.deliveries_out.try_recv().ok()
     }
 
+    /// Records the properties of the delivery being received, and refuses it when its content
+    /// header announces a body larger than the connection's maximum delivery size.
     fn handle_content_header_frame(
         &mut self,
         size: PayloadSize,
         properties: BasicProperties,
-    ) -> Option<Delivery> {
-        if let Some(delivery) = self.current_message.as_mut() {
-            delivery.properties = properties;
-        }
+    ) -> Option<DeliveryResult> {
+        self.current_message = match self.current_message.take() {
+            Some(IncomingDelivery::Assembling(mut delivery)) => {
+                delivery.properties = properties;
+                Some(match self.buffer_limit.max_delivery_size() {
+                    Some(limit) if exceeds(size, limit) => {
+                        trace!(
+                            consumer_tag=%self.tag,
+                            delivery_tag=delivery.delivery_tag,
+                            body_size=size,
+                            limit,
+                            "refusing a delivery larger than the limit"
+                        );
+                        IncomingDelivery::Refused {
+                            delivery,
+                            body_size: size,
+                            limit,
+                        }
+                    }
+                    _ => IncomingDelivery::Assembling(delivery),
+                })
+            }
+            other => other,
+        };
         self.check_new_delivery_complete(size == 0)
     }
 
+    /// Adds a body frame to the delivery being assembled. The frame of a refused delivery is
+    /// dropped here, so no more than one frame of its body is ever held.
     fn handle_body_frame(
         &mut self,
         remaining_size: PayloadSize,
         payload: Vec<u8>,
-    ) -> Option<Delivery> {
-        if let Some(delivery) = self.current_message.as_mut() {
+    ) -> Option<DeliveryResult> {
+        if let Some(IncomingDelivery::Assembling(delivery)) = self.current_message.as_mut() {
             delivery.receive_content(payload);
         }
         self.check_new_delivery_complete(remaining_size == 0)
     }
 
-    fn check_new_delivery_complete(&mut self, complete: bool) -> Option<Delivery> {
+    fn check_new_delivery_complete(&mut self, complete: bool) -> Option<DeliveryResult> {
         if !complete {
             return None;
         }
-        self.current_message
-            .take()
-            .inspect(|_| trace!(consumer_tag=%self.tag, "new_delivery"))
+        self.current_message.take().map(|incoming| match incoming {
+            IncomingDelivery::Assembling(delivery) => {
+                trace!(consumer_tag=%self.tag, "new_delivery");
+                Ok(Some(delivery))
+            }
+            IncomingDelivery::Refused {
+                delivery,
+                body_size,
+                limit,
+            } => {
+                trace!(
+                    consumer_tag=%self.tag,
+                    delivery_tag=delivery.delivery_tag,
+                    "refused_delivery"
+                );
+                Err(
+                    ErrorKind::DeliveryTooLarge(Box::new(delivery.refused(body_size, limit)))
+                        .into(),
+                )
+            }
+        })
     }
 
     fn drop_prefetched_messages(&mut self, delegate: Option<Arc<dyn ConsumerDelegate>>) {
@@ -480,8 +545,14 @@ impl Inner {
                 .spawn_infallible(delegate.drop_prefetched_messages());
         }
         while let Some(delivery) = self.next_delivery() {
-            if let Ok(Some(delivery)) = delivery {
-                delivery.acker.invalidate();
+            match delivery {
+                Ok(Some(delivery)) => delivery.acker.invalidate(),
+                Err(error) => {
+                    if let ErrorKind::DeliveryTooLarge(refused) = error.kind() {
+                        refused.acker.invalidate();
+                    }
+                }
+                Ok(None) => {}
             }
         }
     }
@@ -539,7 +610,7 @@ mod test {
     use super::*;
 
     use crate::{
-        ConnectionStatus, ErrorKind, auth::DefaultAuthProvider, frames::Frames,
+        Acker, ConnectionStatus, ErrorKind, auth::DefaultAuthProvider, frames::Frames,
         heartbeat::Heartbeat, internal_rpc::InternalRPC, runtime, secret_update::SecretUpdate,
         socket_state::SocketState, types::DeliveryTag, uri::AMQPUri,
     };
@@ -621,7 +692,69 @@ mod test {
     }
 
     fn bounded(capacity: usize) -> ConsumerBufferLimit {
-        ConsumerBufferLimit::new(NonZeroUsize::new(capacity))
+        ConsumerBufferLimit::new(NonZeroUsize::new(capacity), None)
+    }
+
+    /// A connection whose consumers assemble bodies of at most `max_delivery_size` bytes.
+    fn size_limited(max_delivery_size: usize) -> ConsumerBufferLimit {
+        ConsumerBufferLimit::new(None, NonZeroUsize::new(max_delivery_size))
+    }
+
+    /// A delivery of the `orders` exchange the IO loop starts handing `consumer`, and a handle
+    /// on its acker.
+    fn start_delivery(consumer: &Consumer, delivery_tag: DeliveryTag) -> Acker {
+        let delivery = Delivery::new(
+            1,
+            delivery_tag,
+            "orders".into(),
+            "orders.created".into(),
+            true,
+            None,
+            ErrorHolder::default(),
+        );
+        let acker = delivery.acker.clone();
+        consumer.start_new_delivery(delivery);
+        acker
+    }
+
+    /// The IO loop hands `consumer` the content of the delivery it started: a content header
+    /// announcing the bytes of all `frames`, then each body frame in turn. `received` sees the
+    /// body bytes the consumer holds after each frame.
+    fn receive_body(consumer: &Consumer, frames: &[&[u8]], mut received: impl FnMut(usize)) {
+        let mut remaining: PayloadSize = frames
+            .iter()
+            .map(|frame| PayloadSize::try_from(frame.len()).unwrap())
+            .sum();
+        consumer.handle_content_header_frame(
+            remaining,
+            BasicProperties::default().with_message_id("order-1".into()),
+        );
+        for frame in frames {
+            remaining -= PayloadSize::try_from(frame.len()).unwrap();
+            consumer.handle_body_frame(remaining, frame.to_vec());
+            received(held_body_bytes(consumer));
+        }
+    }
+
+    /// The bytes of body the consumer holds for the delivery it is receiving, if any.
+    fn held_body_bytes(consumer: &Consumer) -> usize {
+        match consumer.lock_inner().current_message.as_ref() {
+            Some(
+                IncomingDelivery::Assembling(delivery) | IncomingDelivery::Refused { delivery, .. },
+            ) => delivery.data.len(),
+            None => 0,
+        }
+    }
+
+    /// The [`OversizedDelivery`] the consumer yields next.
+    fn take_refusal(consumer: &mut Consumer) -> crate::message::OversizedDelivery {
+        let Poll::Ready(Some(Err(error))) = take(consumer) else {
+            panic!("the consumer yields a refusal next");
+        };
+        let ErrorKind::DeliveryTooLarge(refused) = error.kind() else {
+            panic!("the consumer refused a delivery for its size, not {error}");
+        };
+        (**refused).clone()
     }
 
     /// The IO loop hands `consumer` a complete delivery with an empty body.
@@ -781,6 +914,140 @@ mod test {
             deliver(&consumer, delivery_tag);
         }
         assert!(!limit.holds_reads());
+    }
+
+    #[test]
+    fn a_body_larger_than_the_limit_is_dropped_frame_by_frame() {
+        let (mut consumer, _socket_state) = create_bounded_consumer(size_limited(4));
+
+        start_delivery(&consumer, 7);
+        let mut held = Vec::new();
+        receive_body(&consumer, &[b"abc", b"def", b"ghij"], |bytes| {
+            held.push(bytes)
+        });
+
+        assert_eq!(held, [0, 0, 0], "no frame of a refused body is kept");
+        let refused = take_refusal(&mut consumer);
+        assert_eq!(refused.delivery_tag, 7);
+        assert_eq!(refused.exchange.as_str(), "orders");
+        assert_eq!(refused.routing_key.as_str(), "orders.created");
+        assert!(refused.redelivered);
+        assert_eq!(
+            refused
+                .properties
+                .message_id()
+                .as_ref()
+                .map(ShortString::as_str),
+            Some("order-1"),
+            "the content header's properties are kept"
+        );
+        assert_eq!(refused.body_size, 10);
+        assert_eq!(refused.limit.get(), 4);
+        assert_eq!(
+            Error::from(ErrorKind::DeliveryTooLarge(Box::new(refused))).to_string(),
+            "delivery 7 refused: its body of 10 bytes is larger than the limit of 4 bytes"
+        );
+    }
+
+    #[test]
+    fn a_refused_delivery_does_not_end_the_consumer() {
+        let (mut consumer, _socket_state) = create_bounded_consumer(size_limited(4));
+
+        start_delivery(&consumer, 1);
+        receive_body(&consumer, &[b"too large"], |_| {});
+        start_delivery(&consumer, 2);
+        receive_body(&consumer, &[b"ok"], |_| {});
+
+        assert_eq!(take_refusal(&mut consumer).delivery_tag, 1);
+        let Poll::Ready(Some(Ok(delivery))) = take(&mut consumer) else {
+            panic!("the delivery after a refused one arrives");
+        };
+        assert_eq!(delivery.delivery_tag, 2);
+        assert_eq!(delivery.data, b"ok");
+        assert!(
+            take(&mut consumer).is_pending(),
+            "the consumer waits for more deliveries rather than ending"
+        );
+    }
+
+    #[test]
+    fn a_body_of_exactly_the_limit_is_assembled() {
+        let (mut consumer, _socket_state) = create_bounded_consumer(size_limited(4));
+
+        start_delivery(&consumer, 1);
+        let mut held = Vec::new();
+        receive_body(&consumer, &[b"ab", b"cd"], |bytes| held.push(bytes));
+
+        assert_eq!(
+            held,
+            [2, 0],
+            "the body grows, then the complete delivery is handed over"
+        );
+        let Poll::Ready(Some(Ok(delivery))) = take(&mut consumer) else {
+            panic!("a body within the limit arrives");
+        };
+        assert_eq!(delivery.data, b"abcd");
+    }
+
+    #[test]
+    fn without_a_maximum_every_body_is_assembled() {
+        let (mut consumer, _socket_state) = create_bounded_consumer(ConsumerBufferLimit::default());
+
+        let frame = [7; 4096];
+        start_delivery(&consumer, 1);
+        receive_body(&consumer, &[&frame, &frame, &frame], |_| {});
+
+        let Poll::Ready(Some(Ok(delivery))) = take(&mut consumer) else {
+            panic!("an unlimited consumer assembles every body");
+        };
+        assert_eq!(delivery.data.len(), 3 * 4096);
+    }
+
+    #[test]
+    fn a_refused_delivery_takes_its_place_in_the_bounded_buffer() {
+        let limit = ConsumerBufferLimit::new(NonZeroUsize::new(1), NonZeroUsize::new(4));
+        let (mut consumer, _socket_state) = create_bounded_consumer(limit.clone());
+
+        start_delivery(&consumer, 1);
+        receive_body(&consumer, &[b"too large"], |_| {});
+        assert!(
+            limit.holds_reads(),
+            "a refusal the application has not taken fills a buffer of one"
+        );
+
+        take_refusal(&mut consumer);
+        assert!(!limit.holds_reads(), "taking the refusal makes room");
+    }
+
+    #[test]
+    fn dropping_prefetched_messages_invalidates_a_refused_delivery() {
+        let (consumer, _socket_state) = create_bounded_consumer(size_limited(4));
+
+        let acker = start_delivery(&consumer, 1);
+        receive_body(&consumer, &[b"too large"], |_| {});
+        assert!(acker.usable());
+
+        consumer.drop_prefetched_messages();
+        assert!(
+            !acker.usable(),
+            "a refused delivery the application never took cannot be settled any more"
+        );
+    }
+
+    #[test]
+    fn a_reset_forgets_a_delivery_being_refused() {
+        let (mut consumer, _socket_state) = create_bounded_consumer(size_limited(4));
+
+        start_delivery(&consumer, 1);
+        consumer.handle_content_header_frame(10, BasicProperties::default());
+        consumer.reset();
+        start_delivery(&consumer, 2);
+        receive_body(&consumer, &[b"ok"], |_| {});
+
+        let Poll::Ready(Some(Ok(delivery))) = take(&mut consumer) else {
+            panic!("the delivery after a reset arrives");
+        };
+        assert_eq!(delivery.delivery_tag, 2);
     }
 
     #[test]

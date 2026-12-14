@@ -5,15 +5,22 @@ use crate::{
     internal_rpc::InternalRPCHandle,
     protocol::AMQPError,
     types::ShortString,
-    types::{ChannelId, DeliveryTag, MessageCount, ReplyCode},
+    types::{ChannelId, DeliveryTag, MessageCount, PayloadSize, ReplyCode},
 };
-use std::ops::{Deref, DerefMut};
+use std::{
+    num::NonZeroUsize,
+    ops::{Deref, DerefMut},
+};
 
 /// Type wrapping the output of a consumer
 ///
 /// - Ok(Some(delivery)) carries the delivery alongside its channel
 /// - Ok(None) means that the consumer got canceled
-/// - Err(error) carries the error and is always followed by Ok(None)
+/// - Err(error) carries the error and is always followed by Ok(None), except an
+///   [`ErrorKind::DeliveryTooLarge`], which stands in for one delivery the consumer refused for
+///   its size and is followed by the deliveries after it
+///
+/// [`ErrorKind::DeliveryTooLarge`]: crate::ErrorKind::DeliveryTooLarge
 pub type DeliveryResult = Result<Option<Delivery>>;
 
 /// A received AMQP message.
@@ -95,6 +102,71 @@ impl Delivery {
     pub(crate) fn receive_content(&mut self, data: Vec<u8>) {
         self.data.extend(data);
     }
+
+    /// What is left of this delivery once its consumer refused it for a body of `body_size`
+    /// bytes, larger than `limit`: everything but the body, which it never assembled.
+    pub(crate) fn refused(self, body_size: PayloadSize, limit: NonZeroUsize) -> OversizedDelivery {
+        let Self {
+            delivery_tag,
+            exchange,
+            routing_key,
+            redelivered,
+            properties,
+            data: _,
+            acker,
+        } = self;
+        OversizedDelivery {
+            delivery_tag,
+            exchange,
+            routing_key,
+            redelivered,
+            properties,
+            body_size,
+            limit,
+            acker,
+        }
+    }
+}
+
+/// A delivery a consumer refused because its body is larger than the connection's
+/// [`ConnectionProperties::with_max_delivery_size`], carried by
+/// [`ErrorKind::DeliveryTooLarge`].
+///
+/// The consumer read past the body and dropped it frame by frame, so this holds everything of
+/// the delivery but its body. With manual acknowledgements the server keeps the message
+/// unacknowledged until [`Self::acker`] settles it: reject it without requeueing it to drop it,
+/// or to dead-letter it where its queue has a dead-letter exchange. A consumer with automatic
+/// acknowledgements (`no_ack`) has nothing to settle: the server removed the message when it
+/// sent it.
+///
+/// [`ConnectionProperties::with_max_delivery_size`]: crate::ConnectionProperties::with_max_delivery_size
+/// [`ErrorKind::DeliveryTooLarge`]: crate::ErrorKind::DeliveryTooLarge
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct OversizedDelivery {
+    /// The delivery tag of the message, as for [`Delivery::delivery_tag`].
+    pub delivery_tag: DeliveryTag,
+
+    /// The exchange the message was published to, as for [`Delivery::exchange`].
+    pub exchange: ShortString,
+
+    /// The routing key of the message, as for [`Delivery::routing_key`].
+    pub routing_key: ShortString,
+
+    /// Whether this message was redelivered.
+    pub redelivered: bool,
+
+    /// The properties and the headers of the message, which its content header carried.
+    pub properties: BasicProperties,
+
+    /// The size of the body in bytes, as the content header announced it.
+    pub body_size: PayloadSize,
+
+    /// The largest body, in bytes, the connection assembles.
+    pub limit: NonZeroUsize,
+
+    /// The acker used to settle the message.
+    pub acker: Acker,
 }
 
 impl Deref for Delivery {

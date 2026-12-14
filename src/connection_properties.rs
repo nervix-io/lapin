@@ -33,6 +33,7 @@ pub struct ConnectionProperties {
     pub(crate) backoff: ExponentialBuilder,
     pub(crate) auto_recover: bool,
     pub(crate) max_buffered_deliveries: Option<NonZeroUsize>,
+    pub(crate) max_delivery_size: Option<NonZeroUsize>,
     backoff_configured: bool,
 }
 
@@ -45,6 +46,7 @@ impl Default for ConnectionProperties {
             backoff: ExponentialBuilder::default().with_max_times(0 /* no retry by default */),
             auto_recover: false,
             max_buffered_deliveries: None,
+            max_delivery_size: None,
             backoff_configured: false,
         }
     }
@@ -163,6 +165,41 @@ impl ConnectionProperties {
         self.max_buffered_deliveries = Some(capacity);
         self
     }
+
+    /// Refuse a consumer delivery whose body is larger than `limit` bytes, without assembling it.
+    ///
+    /// A consumer assembles the body of each delivery in memory as its frames arrive, so nothing
+    /// but the server's own maximum message size bounds what one delivery holds, and the server
+    /// does not announce that maximum: RabbitMQ's `max_message_size` can be raised to 512 MiB.
+    /// The content header of a delivery announces the size of its body before any of it arrives.
+    /// AMQP gives a client no way to decline a body, so once a header announces more than `limit`
+    /// bytes, the connection reads the body's frames and drops each one as it arrives: it never
+    /// holds more than one frame of that body.
+    ///
+    /// Once the body has passed, the consumer yields, in place of the delivery, an
+    /// [`ErrorKind::DeliveryTooLarge`] error. It carries an [`OversizedDelivery`]: the delivery's
+    /// tag, envelope and properties, the size its header announced, this limit, and an
+    /// [`Acker`] to settle it with. With manual acknowledgements the server keeps the message
+    /// unacknowledged until then: reject it without requeueing it to drop it, or to dead-letter
+    /// it where its queue has a dead-letter exchange. Unlike other consumer errors, this one
+    /// does not end the consumer: the deliveries that follow arrive as usual.
+    ///
+    /// The limit applies to the deliveries of [`Channel::basic_consume`], whether a consumer is
+    /// read as a stream or through a delegate. [`Channel::basic_get`] and returned messages
+    /// assemble their bodies whatever their size.
+    ///
+    /// Without this setting, a consumer assembles every body, whatever its size.
+    ///
+    /// [`Acker`]: crate::Acker
+    /// [`Channel::basic_consume`]: crate::Channel::basic_consume
+    /// [`Channel::basic_get`]: crate::Channel::basic_get
+    /// [`ErrorKind::DeliveryTooLarge`]: crate::ErrorKind::DeliveryTooLarge
+    /// [`OversizedDelivery`]: crate::message::OversizedDelivery
+    #[must_use]
+    pub fn with_max_delivery_size(mut self, limit: NonZeroUsize) -> Self {
+        self.max_delivery_size = Some(limit);
+        self
+    }
 }
 
 impl fmt::Debug for ConnectionProperties {
@@ -173,6 +210,7 @@ impl fmt::Debug for ConnectionProperties {
             .field("backoff", &self.backoff)
             .field("auto_recover", &self.auto_recover)
             .field("max_buffered_deliveries", &self.max_buffered_deliveries)
+            .field("max_delivery_size", &self.max_delivery_size)
             .finish()
     }
 }

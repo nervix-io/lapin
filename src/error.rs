@@ -1,5 +1,6 @@
 use crate::{
-    ChannelState, ConnectionState, notifier::Notifier, protocol::AMQPError, types::ChannelId,
+    ChannelState, ConnectionState, message::OversizedDelivery, notifier::Notifier,
+    protocol::AMQPError, types::ChannelId,
 };
 use amq_protocol::{
     frame::{GenError, ParserError, ProtocolVersion},
@@ -60,6 +61,16 @@ pub enum ErrorKind {
 
     /// The broker did not send a heartbeat within the negotiated timeout.
     MissingHeartbeatError,
+
+    /// A consumer refused a delivery whose body is larger than the connection's
+    /// [`ConnectionProperties::with_max_delivery_size`], without assembling it.
+    ///
+    /// Unlike other consumer errors, it stands in for that one delivery and does not end the
+    /// consumer: the deliveries that follow arrive as usual. Settle the delivery with
+    /// [`OversizedDelivery::acker`] when the consumer acknowledges manually.
+    ///
+    /// [`ConnectionProperties::with_max_delivery_size`]: crate::ConnectionProperties::with_max_delivery_size
+    DeliveryTooLarge(Box<OversizedDelivery>),
 }
 
 impl Error {
@@ -163,6 +174,8 @@ impl Error {
             ErrorKind::NoDefaultRuntime => false,
 
             ErrorKind::MissingHeartbeatError => true,
+
+            ErrorKind::DeliveryTooLarge(_) => false,
         }
     }
 }
@@ -205,6 +218,12 @@ impl fmt::Display for Error {
             ErrorKind::MissingHeartbeatError => {
                 write!(f, "no heartbeat received from server for too long")
             }
+
+            ErrorKind::DeliveryTooLarge(delivery) => write!(
+                f,
+                "delivery {} refused: its body of {} bytes is larger than the limit of {} bytes",
+                delivery.delivery_tag, delivery.body_size, delivery.limit
+            ),
         }
     }
 }
@@ -271,6 +290,9 @@ impl PartialEq for Error {
             (FutureCompleted, FutureCompleted) => true,
             (NoDefaultRuntime, NoDefaultRuntime) => true,
             (MissingHeartbeatError, MissingHeartbeatError) => true,
+            (DeliveryTooLarge(left_inner), DeliveryTooLarge(right_inner)) => {
+                left_inner == right_inner
+            }
 
             _ => false,
         }
