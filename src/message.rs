@@ -169,6 +169,24 @@ pub struct OversizedDelivery {
     pub acker: Acker,
 }
 
+impl OversizedDelivery {
+    /// Craft a new OversizedDelivery for mocking in integration testing, as
+    /// [`Delivery::mock`] crafts a delivery: a consumer refused delivery `delivery_tag` because
+    /// its content header announced a body of `body_size` bytes, larger than `limit`.
+    #[must_use]
+    pub fn mock(
+        delivery_tag: DeliveryTag,
+        exchange: ShortString,
+        routing_key: ShortString,
+        redelivered: bool,
+        body_size: PayloadSize,
+        limit: NonZeroUsize,
+    ) -> Self {
+        Delivery::mock(delivery_tag, exchange, routing_key, redelivered, Vec::new())
+            .refused(body_size, limit)
+    }
+}
+
 impl Deref for Delivery {
     type Target = Acker;
 
@@ -285,5 +303,30 @@ impl Deref for BasicReturnMessage {
 impl DerefMut for BasicReturnMessage {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.delivery
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mocked_oversized_delivery_carries_its_envelope_and_both_sizes() {
+        let refused = OversizedDelivery::mock(
+            7,
+            "orders".into(),
+            "orders.created".into(),
+            true,
+            307_200,
+            NonZeroUsize::new(1024).unwrap(),
+        );
+        assert_eq!(refused.delivery_tag, 7);
+        assert_eq!(refused.exchange.as_str(), "orders");
+        assert_eq!(refused.routing_key.as_str(), "orders.created");
+        assert!(refused.redelivered);
+        assert_eq!(refused.properties, BasicProperties::default());
+        assert_eq!(refused.body_size, 307_200);
+        assert_eq!(refused.limit.get(), 1024);
+        assert!(refused.acker.usable());
     }
 }
